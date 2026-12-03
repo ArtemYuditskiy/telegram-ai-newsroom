@@ -152,6 +152,12 @@ RUSSIAN = {
     "Reschedule": "Перенести",
     "Cancel publication": "Отменить публикацию",
     "Telegram channel": "Канал Telegram",
+    "This publication is scheduled for a different destination.": (
+        "Эта публикация запланирована для другого канала."
+    ),
+    "To send it to the current destination, cancel it and schedule it again.": (
+        "Чтобы отправить её в текущий канал, отмените публикацию и запланируйте её заново."
+    ),
     "Destination not confirmed": "Канал не подтверждён",
     "Confirm destination": "Подтвердить канал",
     "Configure the Telegram channel before scheduling": (

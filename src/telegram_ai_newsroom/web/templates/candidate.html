@@ -81,6 +81,10 @@
         <p>{{ t('Check the delivery reason before scheduling again.') }}</p>
         {% endif %}
         {% if not publication.cancelled_at and publication.state in ('scheduled', 'retry_wait') %}
+        {% if publication.destination and destination and publication.destination != destination %}
+        <p class="review-note warning">{{ t('This publication is scheduled for a different destination.') }}
+          {{ t('To send it to the current destination, cancel it and schedule it again.') }}</p>
+        {% endif %}
         {% if not publication.destination and destination %}
         <form action="/candidates/{{ entry.candidate_id }}/publications/{{ publication.id }}/bind" method="post">
           <input type="hidden" name="csrf" value="{{ csrf }}">

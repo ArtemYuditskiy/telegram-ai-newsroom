@@ -294,6 +294,43 @@ def test_editor_confirms_destination_for_existing_schedule(database: Path) -> No
         assert "Destination not confirmed" not in fixed.text
 
 
+def test_editor_warns_when_pending_publication_targets_another_channel(database: Path) -> None:
+    admin_hash = HASHER.hash(PASSWORD)
+    warning = "This publication is scheduled for a different destination."
+    with TestClient(
+        create_app(database, admin_hash, destination="-10001"),
+        base_url="https://testserver",
+    ) as client:
+        token = sign_in(client)
+        link = candidate_link(
+            client.get("/?state=review").text, "Harbor Driver 4.0 changes reconnect behavior"
+        )
+        approved = client.post(action_path(client.get(link).text, "approve"), data={"csrf": token})
+        schedule = action_path(approved.text, "schedule")
+        due = (datetime.now(UTC) + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M")
+        scheduled = client.post(
+            schedule,
+            data={"csrf": token, "due": due, "timezone": "UTC", "destination": "-10001"},
+        )
+        assert scheduled.status_code == 200
+        assert "Telegram channel -10001" in scheduled.text and warning not in scheduled.text
+
+    with TestClient(
+        create_app(database, admin_hash, destination="-10002"),
+        base_url="https://testserver",
+    ) as client:
+        token = sign_in(client)
+        different = client.get(link)
+        assert "Telegram channel -10001" in different.text and warning in different.text
+        assert "cancel it and schedule it again" in different.text
+        assert "Confirm destination" not in different.text
+        localized = client.get(str(different.url.copy_add_param("lang", "ru")))
+        assert "запланирована для другого канала" in localized.text
+        client.get(str(different.url.copy_add_param("lang", "en")))
+        cancelled = client.post(action_path(different.text, "cancel"), data={"csrf": token})
+        assert cancelled.status_code == 200 and warning not in cancelled.text
+
+
 @pytest.mark.parametrize(
     ("state", "code", "english", "russian"),
     [
