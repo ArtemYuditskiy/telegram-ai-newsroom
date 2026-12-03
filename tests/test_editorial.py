@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -16,7 +17,7 @@ import telegram_ai_newsroom.cli.editorial as cli
 from telegram_ai_newsroom.cli.main import app
 from telegram_ai_newsroom.domain.workflow import CandidateState, DraftState
 from telegram_ai_newsroom.editorial import Audit, EditorialPipeline
-from telegram_ai_newsroom.editorial_store import calls, results
+from telegram_ai_newsroom.editorial_store import CLAIM_LIFETIME, EditorialRepository, calls, results
 from telegram_ai_newsroom.ingestion import Article, Entry, Source
 from telegram_ai_newsroom.ingestion_store import IngestionStore, articles
 from telegram_ai_newsroom.llm import (
@@ -186,6 +187,87 @@ def test_editorial_cli_on_migrated_database(
             await engine.dispose()
 
     asyncio.run(read())
+
+
+def test_duplicate_runs_are_rejected_before_contacting_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "claims.db"
+    config = Config(Path(__file__).resolve().parents[1] / "alembic.ini")
+    config.set_main_option("sqlalchemy.url", f"sqlite+aiosqlite:///{path}")
+    command.upgrade(config, "head")
+
+    async def exercise() -> None:
+        engine = open_database(path)
+        entered, proceed = asyncio.Event(), asyncio.Event()
+        operations: list[Operation] = []
+
+        class WaitingProvider(FakeProvider):
+            async def complete(self, profile: ModelProfile, request: Request) -> Reply:
+                operations.append(request.operation)
+                if request.operation == "score":
+                    entered.set()
+                    await proceed.wait()
+                return await super().complete(profile, request)
+
+        class TestClock:
+            current = datetime(2026, 11, 20, tzinfo=UTC)
+
+            def now(self) -> datetime:
+                return self.current
+
+        try:
+            store = IngestionStore(engine)
+            source = Source(f"https://{HOST}/rss", frozenset({HOST}))
+            await store.approve(source)
+            entry = Entry("claim", URL, "Database release", None, None)
+            await store.record(source, entry, Article(URL, ARTICLE, None), "eligible")
+            async with engine.connect() as conn:
+                identity = await conn.scalar(select(articles.c.candidate_id))
+            assert isinstance(identity, UUID)
+            profile = ModelProfile()
+            settings = cli.EditorialConfig(score=profile, draft=profile, review=profile)
+            clock = TestClock()
+            repo = EditorialRepository(engine, clock)
+            expired = await repo.acquire(identity)
+            clock.current += CLAIM_LIFETIME
+            replacement = await repo.acquire(identity)
+            await repo.release(identity, expired)
+            with pytest.raises(ModelError, match="editorial_run_in_progress"):
+                await repo.acquire(identity)
+            result = await EditorialPipeline(
+                settings.profiles(),
+                dict.fromkeys(settings.profiles(), FakeProvider()),
+                async_no_audit,
+                settings.threshold,
+            ).run("Database release", ARTICLE)
+            with pytest.raises(ModelError, match="editorial_run_expired"):
+                await repo.save(identity, expired, settings.threshold, result)
+            await repo.release(identity, replacement)
+            monkeypatch.setattr("telegram_ai_newsroom.editorial_store.RUN_TIMEOUT", 0)
+            with pytest.raises(ModelError, match="editorial_run_timeout"):
+                async with repo.run(identity):
+                    await asyncio.sleep(0)
+            monkeypatch.setattr("telegram_ai_newsroom.editorial_store.RUN_TIMEOUT", 240)
+            monkeypatch.setattr(cli, "provider", lambda *_: WaitingProvider())
+            async with asyncio.TaskGroup() as group:
+                first = group.create_task(cli.execute(path, identity, settings))
+                await asyncio.wait_for(entered.wait(), timeout=3)
+                try:
+                    with pytest.raises(ModelError, match="editorial_run_in_progress"):
+                        await cli.execute(path, identity, settings)
+                finally:
+                    proceed.set()
+            assert first.result()["draft_id"]
+            assert operations == ["score", "draft", "review"]
+        finally:
+            await engine.dispose()
+
+    asyncio.run(exercise())
+
+
+async def async_no_audit(call: Audit) -> None:
+    pass
 
 
 def test_config_and_eval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

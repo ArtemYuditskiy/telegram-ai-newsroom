@@ -1,11 +1,16 @@
 """Store model audit records and commit validated editorial outcomes."""
 
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import Column, ForeignKey, Integer, Table, Text, Uuid, select
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from telegram_ai_newsroom.domain.clock import SystemClock, utc_timestamp
+from telegram_ai_newsroom.domain.clock import Clock, SystemClock, utc_timestamp
 from telegram_ai_newsroom.domain.workflow import CandidateState, DraftState
 from telegram_ai_newsroom.editorial import Audit, Result
 from telegram_ai_newsroom.ingestion_store import articles
@@ -41,12 +46,79 @@ results = Table(
     Column("draft_details", Text),
     Column("review_details", Text),
 )
+claims = Table(
+    "editorial_claims",
+    metadata,
+    Column("candidate_id", Uuid, ForeignKey("candidates.id"), primary_key=True),
+    Column("run_id", Uuid, nullable=False),
+    Column("expires_at", Text, nullable=False),
+)
+RUN_TIMEOUT = 240
+CLAIM_LIFETIME = timedelta(minutes=5)
+
+
+async def require_claim(
+    session: AsyncSession, candidate_id: UUID, run_id: UUID, clock: Clock
+) -> None:
+    owner = await session.scalar(
+        select(claims.c.run_id).where(
+            claims.c.candidate_id == candidate_id,
+            claims.c.expires_at > utc_timestamp(clock.now()),
+        )
+    )
+    if owner != run_id:
+        raise ModelError("editorial_run_expired")
 
 
 class EditorialRepository:
-    def __init__(self, engine: AsyncEngine) -> None:
+    def __init__(self, engine: AsyncEngine, clock: Clock | None = None) -> None:
         self.sessions = async_sessionmaker(engine)
-        self.clock = SystemClock()
+        self.writer = async_sessionmaker(engine.execution_options(claim_write=True))
+        self.clock = clock if clock is not None else SystemClock()
+
+    async def acquire(self, candidate_id: UUID) -> UUID:
+        run_id = uuid4()
+        async with self.writer.begin() as session:
+            exists = await session.scalar(
+                select(candidates.c.id).where(candidates.c.id == candidate_id)
+            )
+            if exists is None:
+                raise ModelError("candidate_not_eligible")
+            now = self.clock.now()
+            expires_at = utc_timestamp(now + CLAIM_LIFETIME)
+            acquired = await session.scalar(
+                insert(claims)
+                .values(candidate_id=candidate_id, run_id=run_id, expires_at=expires_at)
+                .on_conflict_do_update(
+                    index_elements=[claims.c.candidate_id],
+                    set_={"run_id": run_id, "expires_at": expires_at},
+                    where=claims.c.expires_at <= utc_timestamp(now),
+                )
+                .returning(claims.c.run_id)
+            )
+            if acquired is None:
+                raise ModelError("editorial_run_in_progress")
+        return run_id
+
+    async def release(self, candidate_id: UUID, run_id: UUID) -> None:
+        async with self.sessions.begin() as session:
+            await session.execute(
+                claims.delete().where(
+                    claims.c.candidate_id == candidate_id, claims.c.run_id == run_id
+                )
+            )
+
+    @asynccontextmanager
+    async def run(self, candidate_id: UUID) -> AsyncIterator[UUID]:
+        # Commit the claim before external calls. The deadline leaves time for cleanup.
+        run_id = await self.acquire(candidate_id)
+        try:
+            async with asyncio.timeout(RUN_TIMEOUT):
+                yield run_id
+        except TimeoutError as exc:
+            raise ModelError("editorial_run_timeout") from exc
+        finally:
+            await self.release(candidate_id, run_id)
 
     async def read(self, candidate_id: UUID) -> tuple[str, str]:
         async with self.sessions() as session:
@@ -87,7 +159,8 @@ class EditorialRepository:
     async def save(
         self, candidate_id: UUID, run_id: UUID, threshold: int, result: Result
     ) -> UUID | None:
-        async with self.sessions.begin() as session:
+        async with self.writer.begin() as session:
+            await require_claim(session, candidate_id, run_id, self.clock)
             tx = WorkflowTransaction(session, self.clock)
             await tx.advance_candidate(candidate_id, CandidateState.SCORED)
             draft_id = None

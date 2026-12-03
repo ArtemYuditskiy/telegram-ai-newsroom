@@ -187,6 +187,13 @@ RUSSIAN = {
     "A model profile is required to process candidates.": (
         "Для обработки кандидатов нужен профиль модели."
     ),
+    "This article is already being processed. Reload the card later.": (
+        "Для этой новости уже запущена обработка. Обновите карточку позже."
+    ),
+    "This model run expired. Reload the card and try again.": (
+        "Время запуска истекло. Обновите карточку и попробуйте снова."
+    ),
+    "The model run timed out. Try again.": "Модель не успела завершить работу. Попробуйте снова.",
     "A model profile is required to regenerate a draft.": (
         "Для повторной генерации нужен профиль модели."
     ),

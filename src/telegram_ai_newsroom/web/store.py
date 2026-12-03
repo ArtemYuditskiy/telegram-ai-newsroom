@@ -16,7 +16,7 @@ from telegram_ai_newsroom.domain.workflow import (
     PublicationState,
 )
 from telegram_ai_newsroom.editorial import PostText, Review
-from telegram_ai_newsroom.editorial_store import calls, results
+from telegram_ai_newsroom.editorial_store import calls, require_claim, results
 from telegram_ai_newsroom.ingestion_store import articles, sources
 from telegram_ai_newsroom.sqlite import (
     PENDING_PUBLICATION_STATES,
@@ -239,7 +239,9 @@ class EditorStore:
         review: Review | None = None,
         run_id: UUID | None = None,
     ) -> UUID:
-        async with self.db.begin() as db:
+        async with self.schedule_db.begin() as db:
+            if run_id is not None:
+                await require_claim(db, candidate_id, run_id, self.clock)
             tx = WorkflowTransaction(db, self.clock)
             previous = await tx.draft(parent)
             if previous.candidate_id != candidate_id:

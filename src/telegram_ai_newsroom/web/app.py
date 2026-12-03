@@ -32,7 +32,7 @@ from telegram_ai_newsroom.editorial import (
     PostText,
     Review,
 )
-from telegram_ai_newsroom.editorial_store import EditorialRepository
+from telegram_ai_newsroom.editorial_store import EditorialRepository, claims
 from telegram_ai_newsroom.feed_http import FeedHttp, FetchError, checked_host
 from telegram_ai_newsroom.ingestion import Collector, Source
 from telegram_ai_newsroom.ingestion_store import IngestionStore, collect_source
@@ -71,6 +71,11 @@ DELIVERY_REASONS = {
     "worker_interrupted": "The worker stopped before recording the result",
     "empty_text": "The message is empty",
     "message_too_long": "The message exceeds the Telegram limit",
+}
+EDITORIAL_RUN_ERRORS = {
+    "editorial_run_in_progress": "This article is already being processed. Reload the card later.",
+    "editorial_run_expired": "This model run expired. Reload the card and try again.",
+    "editorial_run_timeout": "The model run timed out. Try again.",
 }
 
 
@@ -155,6 +160,7 @@ def create_app(
             try:
                 async with engine.connect() as conn:
                     await conn.execute(select(publications.c.scheduled_for).limit(0))
+                    await conn.execute(select(claims.c.run_id).limit(0))
             except SQLAlchemyError:
                 pass
             else:
@@ -354,7 +360,7 @@ def create_app(
             timezone=timezone,
             destination=destination,
             has_models=config is not None,
-            error=error,
+            error=EDITORIAL_RUN_ERRORS.get(error, error),
             values=values or {},
         )
 
@@ -410,24 +416,27 @@ def create_app(
                 item = await store.candidate(identity, revision)
                 entry = item["entry"]
                 title, body = entry["title"], entry["text"]
-                repo, run_id = EditorialRepository(engine), uuid4()
-                profiles = config.profiles()
+                repo = EditorialRepository(engine)
+                async with repo.run(identity) as run_id:
+                    profiles = config.profiles()
 
-                async def audit(call: Audit) -> None:
-                    await repo.audit(identity, run_id, call)
+                    async def audit(call: Audit) -> None:
+                        await repo.audit(identity, run_id, call)
 
-                async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
-                    stages: tuple[Operation, ...] = ("draft", "review")
-                    providers = {stage: provider(profiles[stage], client) for stage in stages}
-                    pipeline = EditorialPipeline(profiles, providers, audit, config.threshold)
-                    post = await pipeline.generate_draft(title, body)
-                    issue = pipeline.draft_issue(body, post)
-                    review = (
-                        Review(supported=False, issues=[issue])
-                        if issue
-                        else (await pipeline.review_draft(title, body, post.text))
+                    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+                        stages: tuple[Operation, ...] = ("draft", "review")
+                        providers = {stage: provider(profiles[stage], client) for stage in stages}
+                        pipeline = EditorialPipeline(profiles, providers, audit, config.threshold)
+                        post = await pipeline.generate_draft(title, body)
+                        issue = pipeline.draft_issue(body, post)
+                        review = (
+                            Review(supported=False, issues=[issue])
+                            if issue
+                            else (await pipeline.review_draft(title, body, post.text))
+                        )
+                    new_id = await store.revise(
+                        identity, revision, post, "regenerated", review, run_id
                     )
-                new_id = await store.revise(identity, revision, post, "regenerated", review, run_id)
                 redirect_to = f"/candidates/{identity}?revision={new_id}"
             else:
                 raise HTTPException(404, "Unknown draft action")

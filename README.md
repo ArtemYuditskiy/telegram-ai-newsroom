@@ -70,6 +70,10 @@ of the score threshold. Generation must pass the usual local citation and link c
 receives a fixed draft with an intentional factual error, even if model generation failed.
 Schema failures report the phase, field, and error type without printing the failed response.
 
+The editor and CLI share one active model run per candidate. If another run is
+already active, reload the candidate after it finishes. A crashed process leaves
+a claim that expires after five minutes.
+
 Compare prompt versions on the same model and labeled cases:
 
 ```bash

@@ -5,7 +5,7 @@ import json
 import os
 from pathlib import Path
 from typing import Annotated, Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import httpx
 import typer
@@ -58,21 +58,21 @@ async def execute(db: Path, candidate: UUID, config: EditorialConfig) -> dict[st
     engine = open_database(db)
     try:
         repo = EditorialRepository(engine)
-        title, article = await repo.read(candidate)
-        run_id = uuid4()
-        profiles = config.profiles()
+        async with repo.run(candidate) as run_id:
+            title, article = await repo.read(candidate)
+            profiles = config.profiles()
 
-        async def audit(call: Audit) -> None:
-            await repo.audit(candidate, run_id, call)
+            async def audit(call: Audit) -> None:
+                await repo.audit(candidate, run_id, call)
 
-        async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
-            providers = {
-                operation: provider(profile, client) for operation, profile in profiles.items()
-            }
-            result = await EditorialPipeline(profiles, providers, audit, config.threshold).run(
-                title, article
-            )
-        draft_id = await repo.save(candidate, run_id, config.threshold, result)
+            async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
+                providers = {
+                    operation: provider(profile, client) for operation, profile in profiles.items()
+                }
+                result = await EditorialPipeline(profiles, providers, audit, config.threshold).run(
+                    title, article
+                )
+            draft_id = await repo.save(candidate, run_id, config.threshold, result)
         return {
             "candidate_id": str(candidate),
             "run_id": str(run_id),

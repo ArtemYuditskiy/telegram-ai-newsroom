@@ -4,7 +4,7 @@ import asyncio
 import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
@@ -18,6 +18,7 @@ from telegram_ai_newsroom.cli.main import app as cli
 from telegram_ai_newsroom.cli.web import DEMO_FEED, seed
 from telegram_ai_newsroom.delivery_store import Delivery, DeliveryStore
 from telegram_ai_newsroom.domain.workflow import DraftState, PublicationState
+from telegram_ai_newsroom.editorial_store import EditorialRepository
 from telegram_ai_newsroom.feed_http import FetchError
 from telegram_ai_newsroom.ingestion import Article, Collector, Source
 from telegram_ai_newsroom.ingestion_store import IngestionStore
@@ -227,6 +228,36 @@ def test_editor_flow(database: Path) -> None:
             await engine.dispose()
 
     asyncio.run(verify())
+
+
+def test_editor_model_actions_share_candidate_claim(database: Path) -> None:
+    profile = ModelProfile()
+    config = EditorialConfig(score=profile, draft=profile, review=profile)
+
+    async def hold(candidate: UUID) -> None:
+        engine = open_database(database)
+        try:
+            await EditorialRepository(engine).acquire(candidate)
+        finally:
+            await engine.dispose()
+
+    with TestClient(
+        create_app(database, HASHER.hash(PASSWORD), config=config), base_url="https://testserver"
+    ) as client:
+        token = sign_in(client)
+        eligible = candidate_link(
+            client.get("/?state=eligible").text, "Northline CI announces its runtime migration"
+        )
+        review = candidate_link(
+            client.get("/?state=review").text, "Harbor Driver 4.0 changes reconnect behavior"
+        )
+        asyncio.run(hold(UUID(eligible.rsplit("/", 1)[-1])))
+        asyncio.run(hold(UUID(review.split("?", 1)[0].rsplit("/", 1)[-1])))
+        regenerate = action_path(client.get(review).text, "regenerate")
+        for path in (f"{eligible}/process", regenerate):
+            response = client.post(path, data={"csrf": token})
+            assert response.status_code == 409
+            assert "This article is already being processed" in response.text
 
 
 def test_editor_confirms_destination_for_existing_schedule(database: Path) -> None:
